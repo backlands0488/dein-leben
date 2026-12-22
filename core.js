@@ -40,7 +40,7 @@
     return {
       app: 'dein-leben', version: 1, settings: { heightCm: null }, habits: [], checks: {}, weights: [],
       measurements: [], exercises: DEFAULT_EXERCISES.map(([id, name, cat, type, uni]) => ({ id, name, cat, type, uni })),
-      sessions: [], pauses: [], vacations: [], templates: [], lastBackup: null, notices: []
+      sessions: [], pauses: [], vacations: [], plans: {}, stages: {}, templates: [], lastBackup: null, notices: [], goals: [], goalLog: []
     };
   }
   function validate(s) {
@@ -48,7 +48,7 @@
     for (const k of ['habits', 'weights', 'exercises', 'sessions']) if (!Array.isArray(s[k])) throw new Error(`Die Datei ist unvollständig (${k} fehlt).`);
     s.checks = s.checks || {}; s.measurements = s.measurements || []; s.pauses = s.pauses || [];
     s.settings = s.settings || {}; s.notices = s.notices || [];
-    s.goals = s.goals || []; s.goalLog = s.goalLog || []; s.vacations = s.vacations || []; s.templates = s.templates || [];
+    s.goals = s.goals || []; s.goalLog = s.goalLog || []; s.vacations = s.vacations || []; s.plans = s.plans || {}; s.stages = s.stages || {}; s.templates = s.templates || [];
     migrateKfa(s);
     migrateCatalog(s);
     migrateHard(s);
@@ -359,8 +359,8 @@
     if (v.to < v.from) return 'Das Ende liegt vor dem Beginn.';
     const min = addDays(today, -VAC_BACK);
     const added = [...dayRange(v.from, v.to)].filter(d => !old || d < old.from || d > old.to);
-    if (added.some(d => d < min)) return `Urlaub lässt sich höchstens ${VAC_BACK} Tage rückwirkend eintragen.`;
-    if ((state.vacations || []).some(x => x !== old && x.id !== (old && old.id) && x.from <= v.to && x.to >= v.from)) return 'Überschneidet sich mit einem anderen Urlaub.';
+    if (added.some(d => d < min)) return `Zeiträume lassen sich höchstens ${VAC_BACK} Tage rückwirkend eintragen.`;
+    if ((state.vacations || []).some(x => x !== old && x.id !== (old && old.id) && x.from <= v.to && x.to >= v.from)) return 'Überschneidet sich mit einem anderen Zeitraum.';
     return null;
   }
 
@@ -370,7 +370,7 @@
     for (const s of state.sessions) {
       if (s.date < from) continue;
       if (s.kind === 'training' && (s.done || (s.items && s.items.length))) set.add(s.date);
-      if (s.kind === 'move' && (s.min || 0) >= 60) set.add(s.date);
+      if (s.kind === 'move' && ((s.min || 0) >= 60 || isUnit(s))) set.add(s.date);
     }
     return set;
   }
@@ -476,18 +476,25 @@
   function goalProgress(state, g, today = todayStr()) {
     const y = String(g.year), start = `${y}-01-01`, end = `${y}-12-31`;
     const started = today >= start, endDay = today < end ? today : end;
-    const elapsed = started ? diffDays(start, endDay) + 1 : 0, total = daysInYear(y);
+    // ab 3.0.0 zählt der laufende Tag erst nach Mitternacht zum Soll
+    const total = daysInYear(y), elapsed = started ? Math.min(total, diffDays(start, today)) : 0;
     if (g.type === 'habit') {
       const h = state.habits.find(x => x.id === g.habitId);
       if (!h) return { started, missing: true };
+      const st = habitStats(state, h, today);
+      // „X-mal pro Woche“: Es zählen Wochen (Montag im Zieljahr), in denen das Wochenziel erreicht ist
+      if (h.type === 'weekly') {
+        const wn = weeksInYear(y), full = started ? mondays(start, end).filter(w => addDays(w, 6) < today).length : 0;
+        const n = started ? weeksDone(state, h, start, end, today) : 0;
+        return { started, value: n, target: g.target, soll: g.target * full / wn, streak: st.cur, unit: 'Wochen', done: n >= g.target };
+      }
       const days = checkedDays(state, h); let n = 0;
       if (started) for (const d of dayRange(start, endDay)) if (days.has(d)) n++;
-      const st = habitStats(state, h, today);
-      return { started, value: n, target: g.target, soll: elapsed, streak: st.cur, done: n >= g.target };
+      return { started, value: n, target: g.target, soll: g.target * elapsed / total, streak: st.cur, unit: 'Tage', done: n >= g.target };
     }
     if (g.type === 'trainings') {
-      const n = state.sessions.filter(s => s.kind === 'training' && s.date >= start && s.date <= endDay && (s.done || (s.items && s.items.length))).length;
-      const soll = g.target * elapsed / total;
+      const n = units(state, start, endDay).length;
+      const soll = y >= UNIT.from.slice(0, 4) ? unitSoll(state, g, today) : g.target * elapsed / total;
       return { started, value: n, target: g.target, soll, done: n >= g.target };
     }
     if (g.type === 'weight') {
@@ -501,6 +508,114 @@
     return { started };
   }
 
+
+
+  // ---------- Einheiten, Etappen, Meilensteine (ab 3.0.0) ----------
+  // Einheit ab 2027: mindestens 45 Minuten und geschwitzt (s.sweat), egal ob Studio oder Bewegung.
+  // Davor zählt wie bisher jede Studio-Einheit, damit alte Jahre unverändert bleiben.
+  const UNIT = { from: '2027-01-01', min: 45, gap: 10 };
+  const unitMins = s => s.kind === 'move' ? (s.min || 0) : isNum(s.mins) ? s.mins : sessDur(s);
+  const isUnit = s => s.date < UNIT.from ? !!counted(s) : !!s.done && s.sweat === true && (unitMins(s) || 0) >= UNIT.min;
+  // Alles Körperliche, auch kurz (für die Sträucher); laufende Einheiten ab 2027 erst nach dem Abschluss
+  const isMoved = s => s.kind === 'move' ? (s.min || 0) > 0 : s.date < UNIT.from ? !!counted(s) : !!s.done;
+  // Training im engeren Sinn (für Lücken und Comebacks): Studio, kurze Einheit oder geschwitzt; Spaziergänge nicht
+  const isTrain = s => isMoved(s) && (s.kind === 'training' || s.mini === true || s.sweat === true);
+  const byDate = (a, b) => a.date.localeCompare(b.date) || (a.num || 0) - (b.num || 0);
+  const units = (state, a, b) => state.sessions.filter(s => s.date >= a && s.date <= b && isUnit(s)).sort(byDate);
+  const sickDays = state => { const s = new Set(); for (const v of state.vacations || []) if (v.kind === 'krank') for (const d of dayRange(v.from, v.to)) s.add(d); return s; };
+  // Tage zwischen zwei Trainingstagen, Krankheitstage zählen nicht mit
+  function gapDays(a, b, sick) { let n = diffDays(a, b); if (sick.size) for (const d of dayRange(addDays(a, 1), b)) if (sick.has(d)) n--; return Math.max(0, n); }
+  function trainGap(state, today = todayStr()) {
+    const ds = state.sessions.filter(s => s.date <= today && isTrain(s)).map(s => s.date).sort();
+    return ds.length ? { last: ds[ds.length - 1], n: gapDays(ds[ds.length - 1], today, sickDays(state)) } : { last: null, n: null };
+  }
+  // Längste Lücke im Jahr, die laufende eingeschlossen
+  function longestGap(state, year, today = todayStr()) {
+    const a = `${year}-01-01`, b = today < `${year}-12-31` ? today : `${year}-12-31`; if (b < a) return null;
+    const sick = sickDays(state), ds = [...new Set(state.sessions.filter(s => s.date >= a && s.date <= b && isTrain(s)).map(s => s.date))].sort();
+    let p = a, best = 0; for (const d of [...ds, b]) { best = Math.max(best, gapDays(p, d, sick)); p = d; }
+    return best;
+  }
+  // Comeback: erstes Training nach mindestens UNIT.gap Tagen ohne
+  function comebacks(state) {
+    const sick = sickDays(state), out = new Set(); let p = null;
+    for (const s of state.sessions.filter(isTrain).sort(byDate)) { if (p && diffDays(p, s.date) >= UNIT.gap) out.add(s.id); p = s.date; }
+    return out;
+  }
+
+  // Quartale. Trainingsziele starten bewusst flacher, damit der Einstieg nach einer Pause schaffbar bleibt.
+  const QSHARE = [0.20, 0.27, 0.26, 0.27];
+  const qRange = (y, q) => { const a = `${y}-${pad(q * 3 - 2)}-01`; return { a, b: monthEnd(`${y}-${pad(q * 3)}-01`) }; };
+  const qOf = d => Math.floor((Number(d.slice(5, 7)) - 1) / 3) + 1;
+  const stageRaw = (state, y, q) => ((state.stages || {})[y] || {})[q] || null;
+  // Einheiten je Quartal: eigene Etappenziele zuerst, der Rest verteilt sich auf die übrigen Quartale; Summe = Jahresziel
+  function unitPlan(state, g) {
+    const own = [1, 2, 3, 4].map(q => { const s = stageRaw(state, String(g.year), q); return s && s.g === g.id && s.t > 0 ? s.t : null; });
+    const free = QSHARE.reduce((a, s, i) => a + (own[i] === null ? s : 0), 0), rest = Math.max(0, g.target - own.reduce((a, v) => a + (v || 0), 0));
+    const out = own.map((v, i) => v === null ? Math.round(rest * QSHARE[i] / free) : v), li = own.lastIndexOf(null);
+    if (li >= 0) out[li] = Math.max(0, out[li] + g.target - out.reduce((a, v) => a + v, 0));
+    return out;
+  }
+  // Soll bis einschließlich gestern (der laufende Tag zählt erst nach Mitternacht)
+  function unitSoll(state, g, today = todayStr()) {
+    const y = String(g.year); if (today <= `${y}-01-01`) return 0; if (today > `${y}-12-31`) return g.target;
+    const p = unitPlan(state, g), q = qOf(today), r = qRange(y, q);
+    return p.slice(0, q - 1).reduce((a, v) => a + v, 0) + p[q - 1] * diffDays(r.a, today) / (diffDays(r.a, r.b) + 1);
+  }
+  const mondays = (a, b) => { const out = []; let w = weekStart(a); if (w < a) w = addDays(w, 7); for (; w <= b; w = addDays(w, 7)) out.push(w); return out; };
+  const weeksInYear = y => mondays(`${y}-01-01`, `${y}-12-31`).length;
+  const weeksDone = (state, h, a, b, today) => { const days = checkedDays(state, h); return mondays(a, b < today ? b : today).filter(w => weekCount(days, w) >= targetAt(h, w)).length; };
+  // Etappe eines Quartals: Schwerpunkt (Jahresziel) und Zielwert; ohne eigene Wahl das Trainingsziel
+  function stageOf(state, y, q, today = todayStr()) {
+    y = String(y); const goals = state.goals.filter(g => String(g.year) === y && g.type !== 'weight'), raw = stageRaw(state, y, q);
+    const g = goals.find(x => raw && x.id === raw.g) || goals.find(x => x.type === 'trainings') || goals[0]; if (!g) return null;
+    const { a, b } = qRange(y, q), end = b < today ? b : today, days = diffDays(a, b) + 1, el = today <= a ? 0 : Math.min(days, diffDays(a, today));
+    const own = raw && raw.g === g.id && raw.t > 0 ? raw.t : null; let n = 0, t, unit;
+    if (g.type === 'trainings') { t = unitPlan(state, g)[q - 1]; unit = 'Einheiten'; n = end >= a ? units(state, a, end).length : 0; }
+    else {
+      const h = state.habits.find(x => x.id === g.habitId); if (!h) return null;
+      if (h.type === 'weekly') { const w = mondays(a, b).length; t = own || Math.min(w, Math.round(g.target * w / weeksInYear(y))); unit = 'Wochen'; n = end >= a ? weeksDone(state, h, a, b, today) : 0; }
+      else { t = own || Math.round(g.target * days / daysInYear(y)); unit = 'Tage'; if (end >= a) for (const d of checkedDays(state, h)) if (d >= a && d <= end) n++; }
+    }
+    return { g, q, a, b, n, t, unit, own: !!own, soll: t * el / days, started: today >= a, over: today > b, ok: n >= t };
+  }
+
+  // Meilensteine: aus den vorhandenen Daten berechnet, nichts davon geht verloren. gold = Montage der goldenen Wochen
+  function milestones(state, today = todayStr(), gold = []) {
+    const out = [], y = today.slice(0, 4);
+    const steps = (id, list, ts, name, unit, extra = {}) => { for (const t of ts) out.push({ id: `${id}${t}`, n: t, unit, name: name(t), have: list.length, d: list.length >= t ? list[t - 1] : null, ...extra }); };
+    const all = state.sessions.filter(s => s.date <= today && isUnit(s)).sort(byDate).map(s => s.date);
+    steps('u', all, [25, 50, 75, 100, 150, 200, 250, 300], t => `${t} Einheiten insgesamt`, 'Einheiten', { c: 0 });
+    for (const yy of [...new Set([UNIT.from.slice(0, 4), y])].filter(v => v >= UNIT.from.slice(0, 4))) steps(`y${yy}-`, all.filter(d => d.startsWith(yy)), [1, 10, 25, 50, 75, 100], t => t === 1 ? `Erste Einheit ${yy}` : `${t} Einheiten ${yy}`, yy, { c: 0, year: yy });
+    for (const h of state.habits.filter(h => h.type === 'daily')) {
+      const days = checkedDays(state, h), off = offDays(state, h), run = []; let best = 0, cur = 0;
+      if (h.start <= today) for (const d of dayRange(h.start, today)) { if (days.has(d)) { cur++; if (cur > best) { best = cur; run.push(d); } } else if (!off.has(d) && d !== today) cur = 0; }
+      steps(`h${h.id}-`, run, [30, 100, 200, 300, 365, 500, 730, 1000], t => `${t} Tage: ${h.name}`, 'Tage', { c: 1, have: cur });
+      for (const m of out) if (m.id.startsWith(`h${h.id}-`)) m.have = m.d ? m.n : cur;
+    }
+    for (const h of state.habits.filter(h => h.type === 'weekly' && h.link !== 'sport')) {
+      const days = checkedDays(state, h);
+      steps(`w${h.id}-`, h.start <= today ? mondays(weekStart(h.start), today).filter(w => weekCount(days, w) >= targetAt(h, w)).map(w => addDays(w, 6) < today ? addDays(w, 6) : today) : [], [5, 10, 25, 40, 52, 100], t => `${t} Wochen: ${h.name}`, 'Wochen', { c: 4 });
+    }
+    steps('r', records({ ...state, sessions: state.sessions.filter(s => s.date <= today) }).map(r => r.d).sort(), [10, 25, 50, 75, 100, 150], t => `${t} Rekorde`, 'Rekorde', { c: 2 });
+    steps('g', gold.map(w => addDays(w, 6) < today ? addDays(w, 6) : today), [1, 5, 10, 25, 50], t => t === 1 ? 'Erste goldene Woche' : `${t} goldene Wochen`, 'goldene', { c: 3 });
+    // Überraschungen: bleiben geheim, bis sie erreicht sind
+    const secret = (id, n, unit, name, d) => out.push({ id, n, unit, name, d: d || null, secret: true, have: d ? 1 : 0, c: 5 });
+    const from = UNIT.from, tr = state.sessions.filter(s => s.date <= today && s.date >= from && isTrain(s)).sort(byDate), cb = comebacks(state), un = tr.filter(isUnit);
+    secret('s-back', '↺', 'Comeback', 'Zurück nach einer Pause', (tr.find(s => cb.has(s.id)) || {}).date);
+    const wk = new Map(); for (const s of un) { const w = weekStart(s.date), l = wk.get(w) || []; l.push(s.date); wk.set(w, l); }
+    const three = [...wk.values()].find(l => l.length >= 3); secret('s-three', '3×', 'Woche', 'Drei Einheiten in einer Woche', three && three[2]);
+    let run = 0, prev = null, four = null; for (const w of [...wk.keys()].sort()) { run = wk.get(w).length >= 2 ? (prev && addDays(prev, 7) === w && run ? run + 1 : 1) : 0; prev = w; if (run === 4 && !four) four = wk.get(w)[1]; }
+    secret('s-four', '4', 'Wochen', 'Vier Wochen lang zwei Einheiten', four);
+    secret('s-early', '☀', 'früh', 'Einheit vor 8 Uhr begonnen', (un.find(s => s.startedAt && s.startedAt.slice(0, 10) === s.date && s.startedAt.slice(11, 13) < '08') || {}).date);
+    const long = un.find(s => (unitMins(s) || 0) >= 90); secret('s-long', '90', 'Minuten', 'Eine Einheit über 90 Minuten', long && long.date);
+    return out;
+  }
+  // Nächster sichtbarer Meilenstein, wahlweise nur Training
+  function nextMile(list, test) {
+    const open = list.filter(m => !m.d && !m.secret && test(m)).sort((a, b) => (b.have / b.n) - (a.have / a.n) || a.n - b.n);
+    return open[0] || null;
+  }
 
   // ---------- Übungskatalog ----------
   // Schema: Bewegung [Variante] (Gerät). Felder: Schlüssel | Name | Hauptmuskel | Nebenmuskeln | Gerät | Messart | Kategorie | Suchbegriffe | einseitig
@@ -695,7 +810,7 @@ mob-unter|Mobility – Unterkörper|mobil||sonst|done|Reha|Mobilität,Beine`;
 
   // ---------- Trainingsstatistik ----------
   const counted = s => s.kind === 'training' && (s.done || (s.items && s.items.length));
-  const sessMin = s => sessDur(s);
+  const sessMin = s => isNum(s.mins) ? s.mins : sessDur(s);
   const setCount = (ex, it) => ex && ex.type !== 'done' && ex.type !== 'cardio' ? (it.sets || []).filter(x => !x.pre && Object.values(x).some(v => v !== null && v !== undefined && v !== '')).length : 0;
   // Sätze je Muskel: Hauptmuskel zählt ganz, Nebenmuskeln halb
   function trainStats(state, a, b) {
@@ -1202,6 +1317,7 @@ mob-unter|Mobility – Unterkörper|mobil||sonst|done|Reha|Mobilität,Beine`;
     trainStats, radarOf, records, weekStreak, sessMin, counted, diffOf, shares,
     HARD, addMonths, winQuota, passes, bufferInfo, hardStatus, hardBound, diffGate, activeCount, activateBlock, tickHard, hardViolations, migrateHard,
     PROG, LOADED, progable, perfKey, PERF_UNIT, stepDefault, progDefaultOn, workSets, progHist, progDerive, progStd, progCfg, settleProg, progFor, backLoad, stepUp, stepDown,
+    UNIT, unitMins, isUnit, isMoved, isTrain, units, trainGap, longestGap, comebacks, qRange, qOf, unitPlan, unitSoll, weeksInYear, stageOf, milestones, nextMile,
     VAC_BACK, vacSet, vacAt, setVac, offDays, vacOn, weekOff, vacCheck, winFrom, minEnd, hardFrom,
     LETTERS, tplOf, rotTemplates, tplLetter, rotation, tplLast, filled, tplDiff, tplApply, capLimit,
     TREND, trendAt, trendNear, trendSeries, paceAt, course, GOAL, avg30At, goalLine, goalCourse, autoGoal, goalDays, migrateGoalAuto, weekdayDiff, lastWeighDay, wKey, altDuplicates, isAltFat, fatPoints, sessDur, markStart
